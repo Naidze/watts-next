@@ -1,7 +1,8 @@
 # Checks the phone app (app/) when it or the athlete it shows changes. Every push: do the types fit and does the app's code
 # bundle for both phones. The full builds take a quarter of an hour, so they run after a merge, or when started by hand
 # ("Run workflow", or `gh workflow run app.yml --ref <branch>`): an Android app to install by hand and an iPhone simulator
-# build, both opened on a pretend phone and photographed. Results are under the run's "Artifacts"; the pictures are also in
+# build, both opened on a pretend phone and photographed. After a merge the Android app also goes on the repository's
+# Releases page, always at the same link. Results are under the run's "Artifacts"; the pictures are also in
 # the log as base64, for those who can only read that.
 name: app
 on:
@@ -11,6 +12,7 @@ on:
         "app/**",
         "src/watts/figure/**",
         "src/watts/strength/exercises.ts",
+        "src/watts/strength/marked.ts",
         "src/watts/phone/apptypes.ts",
         "src/watts/strength/signs.ts",
         "public/watts-next/athlete/**",
@@ -33,6 +35,7 @@ concurrency:
   cancel-in-progress: true
 env:
   EXPO_NO_TELEMETRY: 1
+  PUBLISH: ${{ inputs.release || (github.event_name == 'push' && github.ref == 'refs/heads/main') }} # the same as the release job's "if"
 jobs:
   check:
     runs-on: ubuntu-latest
@@ -75,11 +78,25 @@ jobs:
             ~/.gradle/wrapper
           key: gradle-${{ hashFiles('app/package-lock.json') }}
           restore-keys: gradle-
+      - uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+        with:
+          path: ~/.cache/ccache
+          key: ccache-android-${{ github.run_id }} # a new one each time: a saved cache can't be changed
+          restore-keys: ccache-android-
+      - name: Keep the libraries' compiled C++ for the next build
+        run: |
+          sudo apt-get update -qq && sudo apt-get install -y -qq ccache
+          ccache --set-config=max_size=1G --set-config=compiler_check=content --set-config=sloppiness=pch_defines,time_macros,include_file_mtime,include_file_ctime --set-config=pch_external_checksum=true
+          ccache --zero-stats
       - name: Build
-        run: cd android && ./gradlew assembleRelease --build-cache --no-daemon -PreactNativeArchitectures=arm64-v8a,x86_64${{ inputs.release && ',armeabi-v7a' || '' }} # x86_64: the pretend phone; armeabi-v7a: older cheap phones
+        env:
+          CMAKE_C_COMPILER_LAUNCHER: ccache
+          CMAKE_CXX_COMPILER_LAUNCHER: ccache
+        run: cd android && ./gradlew assembleRelease --build-cache --no-daemon -PreactNativeArchitectures=arm64-v8a,x86_64${{ env.PUBLISH == 'true' && ',armeabi-v7a' || '' }} # x86_64: the pretend phone; armeabi-v7a: older cheap phones
+      - run: ccache --show-stats
       - run: mkdir -p out && cp android/app/build/outputs/apk/release/app-release.apk out/watts-next.apk
       - name: For real phones, without the pretend phone's part
-        if: inputs.release
+        if: env.PUBLISH == 'true'
         run: |
           TOOLS=$(ls -d "$ANDROID_HOME"/build-tools/* | sort -V | tail -1)
           cp out/watts-next.apk /tmp/a.apk && zip -qd /tmp/a.apk 'lib/x86_64/*' 'META-INF/*.SF' 'META-INF/*.RSA' 'META-INF/MANIFEST.MF' || [ $? = 12 ]
@@ -199,7 +216,7 @@ jobs:
       - if: always()
         run: for f in out/*.png; do [ -f "$f" ] && echo "PICTURE $f" && base64 < "$f" | fold -w 4000 && echo && echo "END"; done || true
   release:
-    if: inputs.release
+    if: inputs.release || (github.event_name == 'push' && github.ref == 'refs/heads/main')
     needs: android
     runs-on: ubuntu-latest
     timeout-minutes: 10
